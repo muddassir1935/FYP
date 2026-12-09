@@ -2,6 +2,29 @@
 // Talks to the FastAPI backend: status polling at 2 Hz, MJPEG stream
 // for video, REST for everything else.
 
+// Commands advance the intent so replies already in flight cannot update
+// a newer run. Within an intent, accept status replies in request order.
+function isCurrentStatus(request, intent, lastApplied) {
+  return request.intent === intent && request.sequence > lastApplied;
+}
+
+const statusOrder = { intent: 0, sequence: 0, lastApplied: 0, command: null };
+
+function beginStatusRequest(command = false) {
+  if (command) statusOrder.intent += 1;
+  const request = { intent: statusOrder.intent, sequence: ++statusOrder.sequence };
+  if (command) statusOrder.command = request;
+  return request;
+}
+
+function acceptStatus(request) {
+  if (state.serverDown || !isCurrentStatus(request, statusOrder.intent, statusOrder.lastApplied)) {
+    return false;
+  }
+  statusOrder.lastApplied = request.sequence;
+  return true;
+}
+
 const $ = (id) => document.getElementById(id);
 
 const els = {
@@ -48,10 +71,8 @@ const els = {
 const state = {
   running: false,
   paused: false,
-  // True while a POST /api/run/start request is in flight from this tab.
-  // Prevents a concurrent 200 ms status poll from overwriting the
-  // "Starting" UI with the previous "stopped"/"idle" status.
   starting: false,
+  cancelRequested: false,
   // Whether the <img> is attached to the current run's MJPEG stream.
   // Reset on every stop: the backend stream ends when a run stops,
   // and the <img> otherwise keeps showing the dead stream's last
@@ -143,7 +164,8 @@ async function loadWeights() {
   }
   els.noWeights.hidden = weights.length > 0;
   els.weightsSelect.disabled = weights.length === 0;
-  els.btnStart.disabled = weights.length === 0;
+  els.btnStart.disabled = weights.length === 0 || state.running || state.paused
+    || state.starting || state.serverDown;
 }
 
 async function loadDefaults() {
@@ -216,6 +238,7 @@ function playSiren() {
 function setRunningUI(running, starting = false, paused = false) {
   state.running = running;
   state.paused = paused;
+  state.starting = starting;
   const active = running || paused;
   const busy = active || starting;
   els.btnStart.disabled = busy || els.weightsSelect.disabled || state.serverDown;
@@ -269,28 +292,36 @@ els.stream.addEventListener("error", () => {
   els.placeholder.hidden = false;
 });
 
-function applyStatus(s) {
-  // Ignore stale pre-start polls while our own Start request is in flight.
-  if (state.starting && (s.state === "idle" || s.state === "stopped")) {
-    return;
-  }
+function showStopping() {
+  els.pill.className = "pill pill-starting";
+  els.pill.textContent = "Stopping";
+  setRunningUI(false, true);
+  els.btnStop.disabled = true;
+  els.runStatusLine.textContent = "Stopping run…";
+}
 
+function applyStatus(s) {
+  const busy = ["starting", "running", "paused", "stopping"].includes(s.state);
+  if (!busy) state.cancelRequested = false;
   const pill = els.pill;
   pill.className = "pill";
-  if (s.state === "starting") {
+  if (s.state === "stopping" || (busy && state.cancelRequested)) {
+    showStopping();
+  } else if (s.state === "starting") {
     pill.classList.add("pill-starting");
-    pill.textContent = "Starting";
+    pill.textContent = "Warming up";
     setRunningUI(false, true);
     detachStream();
     setPlaceholderText(
-      "Starting run…",
-      "Loading and warming up the model so frame 1 runs at full speed."
+      "Warming up…",
+      "Loading the model and opening the source. Monitoring starts when the run is ready."
     );
-    els.runStatusLine.textContent = "Starting — warming up model…";
+    els.runStatusLine.textContent = "Warming up — monitoring has not started.";
   } else if (s.state === "running") {
     pill.classList.add("pill-running");
     pill.textContent = "Running";
     setRunningUI(true);
+    els.runStatusLine.textContent = `Running: ${s.source_label} · ${s.weights_label}`;
     els.stream.hidden = false;
     els.placeholder.hidden = true;
     if (!state.streamAttached) {
@@ -348,7 +379,7 @@ function applyStatus(s) {
     els.runStatusLine.textContent = `Warning: ${s.warning}`;
   }
 
-  const alerting = s.state === "running" && s.confirmed > 0;
+  const alerting = state.running && s.confirmed > 0;
   if (alerting) {
     state.lastAlertAt = Date.now();
     els.alertText.textContent =
@@ -370,15 +401,34 @@ function applyStatus(s) {
   }
 }
 
-async function pollStatus() {
+async function pollStatus(initial = false) {
+  if (statusOrder.command || state.serverDown) return;
+  const request = beginStatusRequest();
   try {
     const s = await api("/api/run/status");
+    if (!acceptStatus(request)) return;
     state.pollFailures = 0;
     els.backendBanner.hidden = true;
+    if (initial) state.lastSnapshotCount = s.snapshots;
     applyStatus(s);
   } catch (_) {
+    if (!acceptStatus(request)) return;
     state.pollFailures += 1;
     if (state.pollFailures >= 2) els.backendBanner.hidden = false;
+  }
+}
+
+async function runCommand(path, options, onError = () => {}) {
+  const request = beginStatusRequest(true);
+  try {
+    const status = await api(path, { method: "POST", ...options });
+    if (acceptStatus(request)) applyStatus(status);
+  } catch (err) {
+    if (!acceptStatus(request)) return;
+    onError();
+    showError(err.message);
+  } finally {
+    if (statusOrder.command === request) statusOrder.command = null;
   }
 }
 
@@ -413,7 +463,7 @@ els.runForm.addEventListener("submit", async (event) => {
     save_video: $("opt-save").checked,
     record_raw: $("opt-raw").checked,
   };
-  state.starting = true;
+  state.lastSnapshotCount = 0;
   applyStatus({
     state: "starting",
     elapsed_s: 0,
@@ -422,49 +472,32 @@ els.runForm.addEventListener("submit", async (event) => {
     frames: 0,
     detections: 0,
     confirmed: 0,
-    snapshots: state.lastSnapshotCount,
+    snapshots: 0,
   });
-  try {
-    const s = await api("/api/run/start", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    state.starting = false;
-    state.lastSnapshotCount = 0;
-    els.runStatusLine.textContent = `Running: ${s.source_label} · ${s.weights_label}`;
-    applyStatus(s);
-  } catch (err) {
-    state.starting = false;
-    showError(err.message);
+  await runCommand("/api/run/start", {
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }, () => {
     els.runStatusLine.textContent = "";
     setRunningUI(false);
-  }
+  });
 });
 
 els.btnPause.addEventListener("click", async () => {
   els.btnPause.disabled = true;
   const endpoint = state.paused ? "/api/run/resume" : "/api/run/pause";
-  try {
-    const s = await api(endpoint, { method: "POST" });
-    if (s.state === "running" && s.source_label) {
-      els.runStatusLine.textContent = `Running: ${s.source_label} · ${s.weights_label}`;
-    }
-    applyStatus(s);
-  } catch (err) {
-    showError(err.message);
+  await runCommand(endpoint, {}, () => {
     els.btnPause.disabled = !(state.running || state.paused);
-  }
+  });
 });
 
 els.btnStop.addEventListener("click", async () => {
-  els.btnStop.disabled = true;
-  try {
-    applyStatus(await api("/api/run/stop", { method: "POST" }));
-  } catch (err) {
-    showError(err.message);
+  state.cancelRequested = true;
+  showStopping();
+  await runCommand("/api/run/stop", {}, () => {
+    state.cancelRequested = false;
     els.btnStop.disabled = false;
-  }
+  });
 });
 
 // --- server shutdown ----------------------------------------------------
@@ -472,8 +505,10 @@ els.btnStop.addEventListener("click", async () => {
 els.btnShutdown.addEventListener("click", async () => {
   if (!window.confirm("Stop the demo server? The console will stop responding. Start it again from the terminal when you need it.")) return;
   els.btnShutdown.disabled = true;
+  const request = beginStatusRequest(true);
   try {
     await api("/api/server/shutdown", { method: "POST" });
+    if (!acceptStatus(request)) return;
     state.serverDown = true;
     if (pollTimer !== null) clearTimeout(pollTimer);
     setRunningUI(false);
@@ -482,8 +517,11 @@ els.btnShutdown.addEventListener("click", async () => {
     els.backendBanner.hidden = false;
     els.runStatusLine.textContent = "Server stopped.";
   } catch (err) {
+    if (!acceptStatus(request)) return;
     showError(err.message);
     els.btnShutdown.disabled = false;
+  } finally {
+    if (statusOrder.command === request) statusOrder.command = null;
   }
 });
 
@@ -579,11 +617,9 @@ document.addEventListener("fullscreenchange", () => {
 (async function init() {
   try {
     await Promise.all([loadSources(), loadWeights(), loadSnapshots(), loadDefaults()]);
-    const s = await api("/api/run/status");
-    state.lastSnapshotCount = s.snapshots;
     // applyStatus attaches the stream when the state is running, so a
     // page reloaded mid-run reattaches through the same code path.
-    applyStatus(s);
+    await pollStatus(true);
   } catch (err) {
     showError(`Could not reach the backend: ${err.message}`);
     els.backendBanner.hidden = false;

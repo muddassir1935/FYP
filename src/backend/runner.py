@@ -24,6 +24,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from src.pipeline import (
     FALLBACK_FPS,
@@ -36,6 +37,7 @@ from src.pipeline import (
     detect_openvino_device,
     draw_annotations,
 )
+from src.pipeline.capture import source_label as redact_source
 from src.pipeline.thresholds import CONF_GUN, CONF_KNIFE, DEFAULT_CONF
 
 logger = logging.getLogger("sentinel.demo_runner")
@@ -50,6 +52,33 @@ VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 SNAPSHOT_RE = re.compile(
     r"^threat_(?P<class>Gun|Knife)_(?P<stamp>\d{8}_\d{6})_t(?P<track>\d+)\.jpg$"
 )
+
+
+class _WebTimestampSidecar(TimestampSidecar):
+    """Surface buffered I/O failures through the dashboard's run warning."""
+
+    def __init__(self, path: str, warn: Callable[[str], None]) -> None:
+        super().__init__(path)
+        self._warn = warn
+
+    def flush(self) -> None:
+        if self._handle is None or self.disabled:
+            return
+        try:
+            self._handle.flush()
+            self._lines_since_flush = 0
+        except Exception as exc:
+            self._broken = True
+            self._warn(f"Timestamp sidecar flush failed for {self.path}: {exc}")
+
+    def close(self) -> None:
+        self.flush()
+        handle, self._handle = self._handle, None
+        if handle is not None:
+            try:
+                handle.close()
+            except Exception as exc:
+                self._warn(f"Timestamp sidecar close failed for {self.path}: {exc}")
 
 
 @dataclass(frozen=True)
@@ -169,7 +198,7 @@ class DemoRunner:
         """Start a run. Raises ValueError on a bad config, RuntimeError
         if a run is already active or the model cannot load."""
         with self._lock:
-            if self._state in ("starting", "running", "paused"):
+            if self._state in ("starting", "running", "paused", "stopping"):
                 raise RuntimeError("A run is already active — stop it first.")
             weights_path = self._resolve_weights(config.weights_id)
             source = self._resolve_source(config)
@@ -193,8 +222,8 @@ class DemoRunner:
             self._stop_event.clear()
 
         # Model load + warmup happen outside the lock (while state is
-        # "starting") and BEFORE FrameSource opens, so frame 1 of the
-        # video is analyzed at full speed with zero missed opening seconds.
+        # "starting") and before capture opens. Monitoring cannot begin
+        # until warmup and source startup have completed.
         try:
             detector = self._get_or_load_detector(weights_path, config)
         except FileNotFoundError as exc:
@@ -242,12 +271,15 @@ class DemoRunner:
                 stream.release()
             except Exception:
                 pass
-            self._fail(f"Could not open source {config.source!r}: {exc}")
+            safe_source = self._source_label(config)
+            detail = str(exc)
+            if isinstance(source, str):
+                detail = detail.replace(source, redact_source(source))
+            message = f"Could not open source {safe_source!r}: {detail}"
+            self._fail(message)
             # A bad source is the caller's fault (bad file, busy
             # webcam), not a server error — ValueError maps to 400.
-            raise ValueError(
-                f"Could not open source {config.source!r}: {exc}"
-            ) from exc
+            raise ValueError(message) from None
         if self._cancel_start.is_set():
             stream.release()
             self._fail("Run cancelled while starting.")
@@ -258,21 +290,26 @@ class DemoRunner:
             # Explicit log dir only: omitting the kwarg keeps the
             # worker's own default (repo-root logs/).
             worker_kwargs["log_dir"] = self.log_dir
-        worker = InferenceWorker(
-            stream,
-            detector,
-            voter,
-            cv2_module=cv2,
-            tracker=config.tracker,
-            snapshots_dir=self.snapshots_dir,
-            # Header provenance: the video/webcam name + the planned
-            # recording filename. When the writer cannot be opened the
-            # header still names the planned file (the display loop
-            # warns loudly in that case) — the file simply never appears.
-            source=self._source_label(config),
-            recording=planned_recording,
-            **worker_kwargs,
-        )
+        try:
+            worker = InferenceWorker(
+                stream,
+                detector,
+                voter,
+                cv2_module=cv2,
+                tracker=config.tracker,
+                snapshots_dir=self.snapshots_dir,
+                source=self._source_label(config),
+                recording=planned_recording,
+                **worker_kwargs,
+            )
+        except Exception as exc:
+            try:
+                stream.release()
+            except Exception:
+                logger.exception("Could not release capture after worker setup failed")
+            message = f"Could not initialize the inference worker: {exc}"
+            self._fail(message)
+            raise RuntimeError(message) from exc
         with self._lock:
             self._stream = stream
             self._worker = worker
@@ -289,26 +326,27 @@ class DemoRunner:
         try:
             worker.start()
             with self._lock:
-                torn_down = self._state != "running"
+                torn_down = self._state != "running" or self._worker is not worker
+                if not torn_down:
+                    self._display_thread = threading.Thread(
+                        target=self._display_loop, args=(cv2,), name="sentinel-display",
+                        daemon=True,
+                    )
+                    self._display_thread.start()
             if torn_down:
                 # stop() raced start() and tore the run down while the
                 # worker was starting: do not launch a display thread
                 # for a run that is already finished.
                 return self.status()
-            self._display_thread = threading.Thread(
-                target=self._display_loop, args=(cv2,), name="sentinel-display",
-                daemon=True,
-            )
-            self._display_thread.start()
         except Exception as exc:
-            self._teardown()
-            self._fail(f"Could not start the run threads: {exc}")
-            raise RuntimeError(f"Could not start the run threads: {exc}") from exc
+            message = f"Could not start the run threads: {exc}"
+            self._stop(expected_worker=worker, error=message)
+            raise RuntimeError(message) from exc
         logger.info(
             "run started: source=%s (%s) weights=%s conf Gun=%.2f Knife=%.2f "
             "imgsz=%d min_hits=%d confirm_window=%.1fs confirm_min_span=%.1fs "
             "save_video=%s record_raw=%s",
-            config.source, config.source_type, config.weights_id,
+            self._source_label(config), config.source_type, config.weights_id,
             config.conf_gun, config.conf_knife, config.imgsz,
             config.min_hits, config.confirm_window_s,
             config.confirm_min_span_s, config.save_video, config.record_raw,
@@ -363,11 +401,21 @@ class DemoRunner:
         while this method holds the lock (``threading.Lock`` is not
         re-entrant — that deadlocked the first version).
         """
+        return self._stop()
+
+    def _stop(
+        self, *, display_thread: threading.Thread | None = None,
+        expected_worker: InferenceWorker | None = None, error: str | None = None,
+    ) -> RunInfo:
         with self._lock:
-            cancelling = self._state == "starting"
+            stale = (
+                (display_thread is not None and self._display_thread is not display_thread)
+                or (expected_worker is not None and self._worker is not expected_worker)
+            )
+            cancelling = not stale and self._state == "starting"
             if cancelling:
                 self._cancel_start.set()
-            idle = self._state not in ("running", "paused")
+            idle = stale or self._state not in ("running", "paused")
             if not idle and not cancelling:
                 if self._paused_at is not None:
                     self._paused_total_s += max(
@@ -385,7 +433,14 @@ class DemoRunner:
                 confirmed = len(conf)
             except Exception:
                 pass
-        self._teardown()
+        try:
+            self._teardown()
+        except Exception as exc:
+            logger.exception("Run teardown failed")
+            error = error or f"Run teardown failed: {exc}"
+        if error is not None:
+            self._fail(error)
+            return self.status()
         with self._lock:
             self._state = "stopped"
             self._stopped_at = time.time()
@@ -500,7 +555,7 @@ class DemoRunner:
         else:
             elapsed = 0.0
         return RunInfo(
-            state="running" if state == "stopping" else state,
+            state=state,
             source_label=self._source_label(config) if config else "",
             weights_label=config.weights_id if config else "",
             display_fps=display_fps,
@@ -639,19 +694,25 @@ class DemoRunner:
     def clear_snapshots(self) -> int:
         """Delete all snapshots; returns how many were removed."""
         removed = 0
+        failed = 0
         for path in self.snapshots_dir.glob("threat_*.jpg"):
             try:
                 path.unlink()
                 removed += 1
-            except OSError:
-                pass
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                failed += 1
+                logger.warning("Could not delete snapshot %s: %s", path, exc)
         # Reset the run-start baseline too: status() reports
         # len(snapshots) - _snapshots_at_start, so without this a
         # mid-run clear would silence gallery updates + the siren
         # for the next N threats (one per snapshot that existed
         # when the run started).
         with self._lock:
-            self._snapshots_at_start = 0
+            self._snapshots_at_start = len(self.list_snapshots()) if failed else 0
+            if failed:
+                self._warning = f"Could not delete {failed} snapshot(s); see the server log."
         return removed
 
     # -- internals -------------------------------------------------------
@@ -764,6 +825,9 @@ class DemoRunner:
         return path
 
     def _resolve_source(self, config: RunConfig) -> int | str:
+        if "://" in config.source:
+            label = self._source_label(config)
+            raise ValueError(f"Network sources are unsupported by the demo console: {label!r}")
         if config.source_type == "webcam":
             try:
                 index = int(config.source)
@@ -810,11 +874,13 @@ class DemoRunner:
     def _source_label(config: RunConfig | None) -> str:
         if config is None:
             return ""
-        return (
-            f"Webcam {config.source}"
-            if config.source_type == "webcam"
-            else config.source
-        )
+        label = config.source
+        if "://" in label:
+            url = label.lstrip()
+            label = redact_source(url)
+            if label == url:
+                label = "<network URL>"
+        return f"Webcam {label}" if config.source_type == "webcam" else label
 
     def _fail(self, message: str) -> None:
         with self._lock:
@@ -823,18 +889,6 @@ class DemoRunner:
             self._stopped_at = time.time()
             frames = self._frames_shown
         logger.error("run failed: %s (frames=%d)", message, frames)
-
-    def _teardown_then_fail(self, message: str) -> None:
-        """Release the worker/stream handles BEFORE reporting the
-        error — mirroring stop(), which also sets "stopping" and tears
-        down first. If _fail ran first, the UI would see state "error"
-        and re-enable Start/Delete while the webcam/file handle was
-        still locked (WinError 32 on Windows). Used by _display_loop
-        only; the start() failure paths are unchanged."""
-        with self._lock:
-            self._state = "stopping"
-        self._teardown()
-        self._fail(message)
 
     @staticmethod
     def _probe_duration(path: Path) -> float | None:
@@ -856,29 +910,36 @@ class DemoRunner:
     def _display_loop(self, cv2_module) -> None:
         """Mirror of the CLI demo's display loop: newest frame + latest
         detections -> annotated JPEG, at video rate."""
-        config = self._config
-        stream = self._stream
-        worker = self._worker
+        me = threading.current_thread()
+        with self._lock:
+            if self._display_thread is not me:
+                return
+            config, stream, worker = self._config, self._stream, self._worker
+            planned_path = self._planned_recording_path
         # Explicit failure instead of asserts before the try: an assert
         # firing here used to skip the finally below and wedge the run
         # in "running" forever. (If the run already finished — a stop()
         # raced start() and tore it down before this thread got going —
         # just exit quietly instead of failing a finished run.)
         if config is None or stream is None or worker is None:
-            with self._lock:
-                finished = self._state in ("stopped", "error", "idle")
-            if not finished:
-                self._teardown_then_fail(
-                    "Display loop started without a run configured."
-                )
+            self._stop(
+                display_thread=me, error="Display loop started without a run configured."
+            )
             return
-        me = threading.current_thread()
         fps_counter = RollingFps()
         last_index = 0
         writer = None
         sidecar: TimestampSidecar | None = None
         saved_video_path: str | None = None
         recording_failed = False
+        display_error: str | None = None
+
+        def warn(message: str) -> None:
+            logger.warning(message)
+            with self._lock:
+                if self._display_thread is me:
+                    self._warning = message
+
         try:
             while not self._stop_event.is_set():
                 # Check FIRST, every iteration: the worker can die while
@@ -887,12 +948,14 @@ class DemoRunner:
                 # froze while the UI stayed "Running".
                 if worker.error is not None:
                     break
-                if self.state == "paused":
+                # Sample the terminal flag before reading the retained packet.
+                ended = stream.ended
+                if self.state == "paused" and not ended:
                     time.sleep(PAUSED_POLL_SLEEP_S)
                     continue
                 packet = stream.read()
                 if packet is None or packet[0] == last_index:
-                    if stream.ended and not config.loop:
+                    if ended:
                         break
                     if worker.error is not None:
                         break
@@ -918,17 +981,14 @@ class DemoRunner:
                         # log header can name the recording. If it is
                         # somehow missing, disable recording loudly
                         # instead of inventing a second filename.
-                        saved_video_path = self._planned_recording_path
+                        saved_video_path = planned_path
                         if saved_video_path is None:
                             recording_failed = True
                             warning = (
                                 "Recording enabled but no recording path "
                                 "was planned; recording disabled"
                             )
-                            with self._lock:
-                                self._warning = warning
-                            print(f"WARNING: {warning}")
-                            logger.warning(warning)
+                            warn(warning)
                         else:
                             height, width = display.shape[:2]
                             writer = cv2_module.VideoWriter(
@@ -947,10 +1007,7 @@ class DemoRunner:
                                     "Could not open video recording "
                                     f"{failed_path!r}; recording disabled"
                                 )
-                                with self._lock:
-                                    self._warning = warning
-                                print(f"WARNING: {warning}")
-                                logger.warning(warning)
+                                warn(warning)
                             else:
                                 # True timing for the recording: one
                                 # monotonic timestamp per recorded
@@ -958,7 +1015,7 @@ class DemoRunner:
                                 # problem is the same either way),
                                 # joining the detection log on
                                 # frame_index.
-                                sidecar = TimestampSidecar(saved_video_path)
+                                sidecar = _WebTimestampSidecar(saved_video_path, warn)
                     if writer is not None:
                         # Raw frames by default (record_raw): the
                         # annotated recording is useless as training
@@ -969,46 +1026,40 @@ class DemoRunner:
                 ok, buf = cv2_module.imencode(
                     ".jpg", display, [cv2_module.IMWRITE_JPEG_QUALITY, 85]
                 )
-                if ok:
-                    with self._lock:
-                        self._latest_jpeg = buf.tobytes()
-                        self._frame_seq += 1
-                        self._frames_shown = frame_index
-                        self._display_fps = display_fps
+                if not ok:
+                    raise RuntimeError("JPEG encoder rejected the frame")
+                jpeg = buf.tobytes()
+                with self._lock:
+                    if self._display_thread is not me:
+                        return
+                    self._latest_jpeg = jpeg
+                    self._frame_seq += 1
+                    self._frames_shown = frame_index
+                    self._display_fps = display_fps
+        except Exception as exc:
+            display_error = f"Display failed: {exc}"
         finally:
             if writer is not None:
-                writer.release()
+                try:
+                    writer.release()
+                except Exception as exc:
+                    saved_video_path = None
+                    display_error = display_error or f"Recording finalization failed: {exc}"
+                    warn(f"Recording finalization failed: {exc}")
             if sidecar is not None:
                 sidecar.close()
             with self._lock:
-                if saved_video_path is not None:
+                if self._display_thread is me and saved_video_path is not None:
                     self._saved_video = saved_video_path
-            # Only the CURRENT display thread finishes the run: a stale
-            # thread that outlived its teardown join must not fail a
-            # newer run that reused the runner.
-            with self._lock:
-                current = self._display_thread is me
-                still_running = self._state in ("running", "paused")
-            # The video ended (or inference failed, or the source died)
-            # while the run was still marked running: finish it instead
-            # of leaving the UI stuck on "Running".
-            if current and still_running:
-                if worker.error is not None:
-                    self._teardown_then_fail(
-                        f"Inference failed: {worker.error}"
-                    )
-                elif stream.ended and (stream.is_live or last_index == 0):
-                    # A live source only "ends" by dying, and a file that
-                    # produced zero frames never played: neither is a
-                    # clean stop. Surface the end reason in the error so
-                    # the UI shows why the run ended.
-                    reason = (
-                        "Camera disconnected"
-                        if stream.is_live
-                        else "Could not read video"
-                    )
-                    if stream.end_reason:
-                        reason += f" ({stream.end_reason})"
-                    self._teardown_then_fail(reason)
-                else:
-                    self.stop()
+            if display_error is None and worker.error is not None:
+                display_error = f"Inference failed: {worker.error}"
+            if display_error is None and stream.ended:
+                reason = stream.end_reason
+                if reason not in (None, "eof"):
+                    if reason == "rewind_failed":
+                        problem = "Could not rewind video"
+                    else:
+                        problem = "Camera disconnected" if stream.is_live else "Could not read video"
+                    detail = f": {stream.end_error}" if stream.end_error else ""
+                    display_error = f"{problem} ({reason}){detail}"
+            self._stop(display_thread=me, error=display_error)
