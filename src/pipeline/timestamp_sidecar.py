@@ -21,6 +21,7 @@ disables the sidecar with one WARNING — recording continues.
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 
@@ -47,7 +48,10 @@ class TimestampSidecar:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._handle = open(self.path, "w", encoding="utf-8", buffering=8192)
         except Exception as exc:
-            print(f"WARNING: timestamp sidecar disabled ({exc})")
+            print(
+                f"WARNING: timestamp sidecar disabled (could not open {self.path}: {exc}).",
+                file=sys.stderr,
+            )
             self._broken = True
             self._handle = None
 
@@ -59,7 +63,7 @@ class TimestampSidecar:
 
     @property
     def disabled(self) -> bool:
-        """True when the sidecar could not be opened (writes no-op)."""
+        """True after an open or write failure disables sidecar writes."""
         return self._broken
 
     def write(self, frame_index: int, ts: float) -> None:
@@ -67,19 +71,19 @@ class TimestampSidecar:
         if self._broken or self._handle is None:
             return
         try:
-            self._handle.write(
-                json.dumps(
-                    {"frame_index": int(frame_index), "ts": round(float(ts), 6)}
-                )
-                + "\n"
-            )
+            line = json.dumps(
+                {"frame_index": int(frame_index), "ts": round(float(ts), 6)}
+            ) + "\n"
+            if self._handle.write(line) != len(line):
+                raise OSError("short write")
             self._lines_since_flush += 1
             if self._lines_since_flush >= SIDECAR_FLUSH_EVERY_LINES:
                 self.flush()
         except Exception as exc:
             print(
-                f"WARNING: timestamp sidecar disabled ({exc}) "
-                "— recording continues."
+                f"WARNING: timestamp sidecar disabled (write failed at frame "
+                f"{frame_index} for {self.path}: {exc}) — recording continues.",
+                file=sys.stderr,
             )
             self._broken = True
             self.close()

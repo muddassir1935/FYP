@@ -91,6 +91,7 @@ from src.pipeline import (
     detect_openvino_device,
     draw_annotations,
 )
+from src.pipeline.capture import source_label
 from src.pipeline.thresholds import CONF_GUN, CONF_KNIFE, DEFAULT_CONF
 
 # How long the display loop waits for the inference worker on exit.
@@ -376,7 +377,7 @@ def main() -> int:
         snapshots_dir = Path(args.snapshots_dir)
         snapshots_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"SENTINEL demo - source={args.source!r} weights={args.weights} imgsz={args.imgsz}")
+    print(f"SENTINEL demo - source={source_label(args.source)!r} weights={args.weights} imgsz={args.imgsz}")
     print(f"Confidence thresholds: Gun={conf_gun:.2f} Knife={conf_knife:.2f}")
     print(f"Device: {device or 'auto'}")
     print(f"Confirmation: {args.tracker} + track voting (min_hits={args.min_hits} in {args.confirm_window:.1f}s, min_span={args.confirm_min_span:.1f}s)")
@@ -420,6 +421,9 @@ def main() -> int:
             # plays on — check every iteration, not never.
             if worker.error is not None:
                 break
+            # Read the packet after checking ended so a reader that has
+            # stopped cannot publish an unseen frame between the checks.
+            ended = stream.ended
             packet = stream.read()
             if packet is not None and packet[0] != last_shown_index:
                 frame_index, _ts, frame = packet
@@ -472,7 +476,7 @@ def main() -> int:
                 except cv2.error:
                     user_quit = True
                     break
-            elif stream.ended and not args.loop:
+            elif ended:
                 break
 
             key = cv2.waitKey(1) & 0xFF
@@ -496,22 +500,19 @@ def main() -> int:
     if worker.error is not None:
         print(f"ERROR: inference failed: {worker.error}", file=sys.stderr)
         return 1
-    if stream.ended and not user_quit:
-        # A live source only ends by dying, and a file that produced
-        # zero frames never played: neither is a clean "Demo ended."
+    reason = stream.end_reason if stream.ended else None
+    if not user_quit and reason not in (None, "eof"):
         if stream.is_live:
-            print(
-                "ERROR: camera disconnected (the live stream ended "
-                f"unexpectedly: {stream.end_reason or 'unknown reason'}).",
-                file=sys.stderr,
-            )
-            return 1
-        if last_shown_index == 0:
-            print(
-                "ERROR: could not read video (no frames decoded).",
-                file=sys.stderr,
-            )
-            return 1
+            problem = "camera disconnected"
+        elif reason == "rewind_failed":
+            problem = "could not rewind video"
+        elif last_shown_index == 0:
+            problem = "could not read video (no frames decoded)"
+        else:
+            problem = "video decoding stopped before EOF"
+        detail = f" {stream.end_error}" if stream.end_error else ""
+        print(f"ERROR: {problem} [{reason}].{detail}", file=sys.stderr)
+        return 1
     print("Demo ended.")
     return 0
 
