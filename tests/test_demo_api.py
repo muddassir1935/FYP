@@ -8,12 +8,17 @@ Run from the repo root:  python -m unittest discover -s tests -v
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 try:
@@ -30,6 +35,20 @@ try:
 except ImportError:  # pragma: no cover - helpers missing
     CV2_AVAILABLE = False
     make_tiny_video = None  # type: ignore[assignment]
+
+
+class LauncherTestCase(unittest.TestCase):
+    def test_launcher_rejects_non_loopback_host(self) -> None:
+        result = subprocess.run(
+            [sys.executable, "-B", "scripts/run_demo_ui.py", "--host", "0.0.0.0",
+             "--no-browser"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("invalid choice: '0.0.0.0'", result.stderr)
 
 
 @unittest.skipUnless(FASTAPI_AVAILABLE, "fastapi not installed")
@@ -57,12 +76,16 @@ class ApiTestCase(unittest.TestCase):
             save_video_dir=root / "rec",
         )
         self.app = app
-        # Loopback base URL: the Origin/Host middleware rejects
-        # non-loopback Hosts, and the default TestClient host
-        # "testserver" is not loopback. The real launcher binds
-        # 127.0.0.1, so tests use the same host — no bypass in prod.
-        self.client = TestClient(app, base_url="http://127.0.0.1")
+        self.client = self._client_for_peer("127.0.0.1")
         self.runner = app.state.runner
+
+    def _client_for_peer(self, host: str) -> TestClient:
+        # Set the ASGI peer independently of the Host header. Older Starlette
+        # TestClient versions don't have a client-address constructor argument.
+        async def app_with_peer(scope: dict, receive, send) -> None:
+            await self.app({**scope, "client": (host, 50000)}, receive, send)
+
+        return TestClient(app_with_peer, base_url="http://127.0.0.1")
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -116,6 +139,41 @@ class ApiTestCase(unittest.TestCase):
             files={"file": ("evil.txt", b"nope", "text/plain")},
         )
         self.assertEqual(res.status_code, 400)
+
+    def test_concurrent_same_name_uploads_isolate_contents_and_cleanup(self) -> None:
+        uploads = self.videos / "uploads"
+        uploads.mkdir()
+        (uploads / "shared.mp4").write_bytes(b"existing")
+        at_probe = Barrier(3, timeout=5)
+
+        def probe(path: Path) -> float | None:
+            at_probe.wait()
+            self.assertEqual(path.suffix, ".part")
+            return None if path.read_bytes() == b"rejected" else 1.0
+
+        def upload(payload: bytes) -> tuple[bytes, int, dict]:
+            with self._client_for_peer("127.0.0.1") as client:
+                response = client.post(
+                    "/api/upload", files={"file": ("shared.mp4", payload, "video/mp4")}
+                )
+            return payload, response.status_code, response.json()
+
+        with patch("src.backend.app.DemoRunner._probe_duration", side_effect=probe):
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                results = list(pool.map(upload, (b"first", b"second", b"rejected")))
+
+        published = {"shared.mp4"}
+        for payload, status, body in results:
+            if payload == b"rejected":
+                self.assertEqual(status, 400, body)
+                continue
+            self.assertEqual(status, 201, body)
+            path = self.videos / body["name"]
+            self.assertNotIn(path.name, published)
+            published.add(path.name)
+            self.assertEqual(path.read_bytes(), payload)
+        self.assertEqual((uploads / "shared.mp4").read_bytes(), b"existing")
+        self.assertEqual({entry.name for entry in uploads.iterdir()}, published)
 
     @unittest.skipUnless(CV2_AVAILABLE, "cv2 not installed")
     def test_upload_accepts_real_video(self) -> None:
@@ -358,6 +416,19 @@ class ApiTestCase(unittest.TestCase):
     def test_stream_without_run_is_503(self) -> None:
         self.assertEqual(self.client.get("/api/stream").status_code, 503)
 
+    def test_loopback_stream_serves_a_frame(self) -> None:
+        self.runner._state = "running"
+
+        def latest_frame() -> tuple[int, bytes]:
+            self.runner._state = "stopped"
+            return 1, b"jpeg-test-frame"
+
+        with patch.object(self.runner, "latest_frame", side_effect=latest_frame):
+            response = self.client.get("/api/stream")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("multipart/x-mixed-replace", response.headers["content-type"])
+        self.assertIn(b"jpeg-test-frame", response.content)
+
     def test_shutdown_without_server_is_409(self) -> None:
         # create_app leaves uvicorn_server None (the plain
         # `uvicorn ...:main_app` launch): nothing to signal.
@@ -426,14 +497,25 @@ class ApiTestCase(unittest.TestCase):
         self.assertEqual(res.status_code, 403)
         self.assertIn("Host", res.json()["detail"])
 
-    def test_origin_host_gets_pass_through(self) -> None:
-        # GETs change no state, so the check does not apply to them —
-        # even with a foreign Origin.
+    def test_origin_host_health_get_passes_through(self) -> None:
+        # Health is outside the protected media routes.
         res = self.client.get(
             "/api/health",
             headers={"Origin": "http://evil.example"},
         )
         self.assertEqual(res.status_code, 200)
+
+    def test_media_gets_reject_foreign_host_origin_and_peer(self) -> None:
+        with self._client_for_peer("192.0.2.1") as remote:
+            for path in ("/api/stream", "/api/snapshots",
+                         "/snapshots/threat_Gun_20261121_120000_t1.jpg"):
+                with self.subTest(path=path):
+                    for headers in ({"Host": "foreign.example"},
+                                    {"Origin": "http://foreign.example"}):
+                        response = self.client.get(path, headers=headers)
+                        self.assertEqual(response.status_code, 403)
+                    # Even a loopback Host header cannot make the peer local.
+                    self.assertEqual(remote.get(path).status_code, 403)
 
     def test_snapshot_traversal_is_404(self) -> None:
         self.assertEqual(
