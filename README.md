@@ -150,12 +150,37 @@ python -m venv venv
 # Linux/macOS:
 source venv/bin/activate
 
-pip install --upgrade pip
-pip install -r requirements.txt
-# CPU-only torch (PyTorch CPU index), ultralytics 8.4.208 and openvino are
-# pinned in requirements.txt. On a CUDA machine, install torch for your
-# CUDA version from pytorch.org first, then install the rest.
+python -m pip install --upgrade pip
 ```
+
+#### CPU or Intel OpenVINO demo laptop
+
+Install the pinned [requirements](requirements.txt). They include the
+PyTorch CPU wheel index and pin `torch==2.15.0+cpu`. The CPU PyTorch
+wheel also applies when the demo uses OpenVINO on the Intel iGPU.
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+#### Local NVIDIA CUDA environment
+
+Use a separate virtual environment. Install matching CUDA builds of
+Torch and TorchVision for your OS and NVIDIA driver using the
+[PyTorch install selector](https://pytorch.org/get-started/locally/).
+Install the remaining local demo pins separately. Installing
+`requirements.txt` here would request the CPU Torch wheel.
+
+```bash
+python -m pip install ultralytics==8.4.208 opencv-python==5.0.0.93 numpy==2.4.6 openvino==2026.4.1
+python -m pip install fastapi==0.115.6 uvicorn==0.54.0 python-multipart==0.0.34 httpx==0.28.1
+python -c "import torch; print(torch.__version__, torch.version.cuda); assert torch.cuda.is_available()"
+```
+
+The local demo pins Ultralytics `8.4.208` for the laptop's OpenVINO
+`intel:gpu` path. Kaggle training uses the notebook's separate environment,
+which installs `8.4.215` in Step 3. Preserve both pins when reproducing runs.
+[Kaggle notebook](notebooks/sentinel_kaggle_training.ipynb)
 
 ### 3. Demo console (no build step)
 
@@ -172,11 +197,10 @@ python scripts/run_demo_ui.py
 
 ## 🖥️ Demo Web UI (FYP-I)
 
-No terminal flags needed — pick a video or webcam, pick weights, press
-Start. One command from the repo root:
+After installing the dependencies for your environment, launch from the
+repo root. Pick a video or webcam, pick weights, and press Start.
 
 ```bash
-pip install -r requirements.txt
 python scripts/run_demo_ui.py
 ```
 

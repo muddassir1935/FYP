@@ -15,6 +15,9 @@ A true positive or false negative counts in the size slice of its
 ground-truth box; a false positive counts in the size slice of its own
 predicted box. Lighting/blur slices are per image.
 
+An existing blank label is an explicit negative. Images with missing,
+unreadable or malformed labels are reported and excluded from scoring.
+
 Thresholds were set from the cleaned frozen test set's own
 distributions (Nov 2026): brightness p10 ~71 / p90 ~174, Laplacian
 variance p25 ~94, box-area fraction p25 ~0.006 / p75 ~0.18 — so no
@@ -46,8 +49,9 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Literal, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -66,6 +70,8 @@ SMALL_MAX = 0.01  # box area fraction below this -> small
 LARGE_MIN = 0.05  # box area fraction above this -> large
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+# Allow roundoff from labels serialized at six decimal places.
+BOX_EDGE_EPS = 1e-6
 
 
 @dataclass
@@ -139,32 +145,58 @@ class SliceStats:
         return out
 
 
-def read_gt(label_path: Path, img_w: int, img_h: int) -> Tuple[List[Box], int]:
-    """Parse a YOLO label file. Missing/empty file = no objects (negative)."""
+@dataclass
+class GroundTruth:
+    status: Literal["positive", "negative", "missing", "unreadable", "malformed"]
+    boxes: List[Box] = field(default_factory=list)
+    issues: List[str] = field(default_factory=list)
+
+
+def read_gt(label_path: Path, img_w: int, img_h: int) -> GroundTruth:
+    """Read normalized YOLO boxes, rejecting the whole image on malformed GT."""
+    try:
+        text = label_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return GroundTruth("missing", issues=["label file does not exist"])
+    except (OSError, UnicodeError) as exc:
+        return GroundTruth("unreadable", issues=[str(exc)])
+
     boxes: List[Box] = []
-    skipped = 0
-    if not label_path.exists():
-        return boxes, skipped
-    for line in label_path.read_text().splitlines():
+    issues: List[str] = []
+    for line_number, line in enumerate(text.splitlines(), 1):
         parts = line.split()
-        if len(parts) < 5:
-            skipped += 1
+        if not parts:
+            continue
+        if len(parts) != 5:
+            issues.append(f"line {line_number}: expected 5 fields")
             continue
         try:
             class_id = int(parts[0])
-            cx, cy, w, h = (float(v) for v in parts[1:5])
+            cx, cy, w, h = (float(v) for v in parts[1:])
         except ValueError:
-            skipped += 1
+            issues.append(f"line {line_number}: invalid class or coordinate")
             continue
-        if class_id not in CLASS_NAMES or w <= 0 or h <= 0:
-            skipped += 1
+        if class_id not in CLASS_NAMES:
+            issues.append(f"line {line_number}: unknown class {class_id}")
             continue
-        x1 = (cx - w / 2) * img_w
-        y1 = (cy - h / 2) * img_h
-        x2 = (cx + w / 2) * img_w
-        y2 = (cy + h / 2) * img_h
-        boxes.append(Box(class_id, x1, y1, x2, y2))
-    return boxes, skipped
+        if not all(isfinite(value) for value in (cx, cy, w, h)):
+            issues.append(f"line {line_number}: non-finite coordinate")
+            continue
+        if not (0 <= cx <= 1 and 0 <= cy <= 1 and 0 < w <= 1 and 0 < h <= 1):
+            issues.append(f"line {line_number}: invalid normalized center or size")
+            continue
+        x1, y1, x2, y2 = cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
+        if not (-BOX_EDGE_EPS <= x1 < x2 <= 1 + BOX_EDGE_EPS
+                and -BOX_EDGE_EPS <= y1 < y2 <= 1 + BOX_EDGE_EPS):
+            issues.append(f"line {line_number}: degenerate or out-of-bounds box")
+            continue
+        boxes.append(Box(
+            class_id, max(0.0, x1) * img_w, max(0.0, y1) * img_h,
+            min(1.0, x2) * img_w, min(1.0, y2) * img_h,
+        ))
+    if issues:
+        return GroundTruth("malformed", issues=issues)
+    return GroundTruth("positive" if boxes else "negative", boxes)
 
 
 def tag_image(gray) -> Tuple[str, str]:
@@ -295,6 +327,8 @@ def main() -> int:
         "size:large": SliceStats(),
     }
     image_rows: List[dict] = []
+    gt_issues: List[dict] = []
+    gt_issue_counts = {"missing": 0, "unreadable": 0, "malformed": 0}
     skipped_lines = 0
     unreadable = 0
     n_pred_total = 0
@@ -305,10 +339,24 @@ def main() -> int:
             unreadable += 1
             continue
         img_h, img_w = gray.shape
-        lighting, blur = tag_image(gray)
         label_path = labels_dir / f"{image_path.stem}.txt"
-        gts, skipped = read_gt(label_path, img_w, img_h)
-        skipped_lines += skipped
+        ground_truth = read_gt(label_path, img_w, img_h)
+        if ground_truth.issues:
+            gt_issue_counts[ground_truth.status] += 1
+            if ground_truth.status == "malformed":
+                skipped_lines += len(ground_truth.issues)
+            gt_issues.append({
+                "file": image_path.name, "label": str(label_path),
+                "status": ground_truth.status, "issues": ground_truth.issues,
+            })
+            print(
+                f"Warning: {ground_truth.status} GT in {label_path}: "
+                f"{'; '.join(ground_truth.issues)}",
+                file=sys.stderr,
+            )
+            continue
+        gts = ground_truth.boxes
+        lighting, blur = tag_image(gray)
 
         results = model.predict(
             source=str(image_path),
@@ -368,6 +416,7 @@ def main() -> int:
                 "lighting": lighting,
                 "blur": blur,
                 "n_gt": len(gts),
+                "gt_status": ground_truth.status,
                 "n_pred": len(preds),
                 # All detections at/above the capture floor, with
                 # confidences — slice numbers can be recomputed at any
@@ -377,7 +426,7 @@ def main() -> int:
         )
 
     n_images = len(image_rows)
-    n_no_gt = sum(1 for r in image_rows if r["n_gt"] == 0)
+    n_no_gt = sum(1 for r in image_rows if r["gt_status"] == "negative")
     n_gt = sum(r["n_gt"] for r in image_rows)
 
     def fmt(value: Optional[float]) -> str:
@@ -387,8 +436,13 @@ def main() -> int:
     print(f"Images: {n_images} ({n_no_gt} negatives), GT boxes: {n_gt}, "
           f"preds: {n_pred_total} (Gun conf={conf_gun}, Knife conf={conf_knife}, "
           f"capture floor={capture_conf}, IoU={args.iou})")
-    if skipped_lines:
-        print(f"Warning: {skipped_lines} malformed label lines skipped")
+    if gt_issues:
+        print(
+            f"Warning: excluded from scoring due to GT: {gt_issue_counts['missing']} missing, "
+            f"{gt_issue_counts['unreadable']} unreadable, {gt_issue_counts['malformed']} malformed "
+            f"({skipped_lines} invalid lines).",
+            file=sys.stderr,
+        )
     if unreadable:
         print(f"Warning: {unreadable} unreadable images skipped")
     print(f"\n{'slice':<16}{'imgs':>6}{'GT':>6}{'TP':>6}{'FP':>6}{'FN':>6}"
@@ -422,12 +476,17 @@ def main() -> int:
             "n_gt": n_gt,
             "n_pred": n_pred_total,
             "skipped_label_lines": skipped_lines,
+            "ground_truth_issue_counts": gt_issue_counts,
+            "ground_truth_issues": gt_issues,
             "unreadable_images": unreadable,
             "slices": {name: stats.as_dict() for name, stats in slices.items()},
             "images": image_rows,
         }
         Path(args.out).write_text(json.dumps(result, indent=2))
         print(f"\nNumbers written to {args.out}")
+    if not n_images:
+        print("No images had scorable ground truth.", file=sys.stderr)
+        return 1
     return 0
 
 

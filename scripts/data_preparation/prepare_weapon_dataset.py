@@ -25,6 +25,7 @@ import random
 import shutil
 import sys
 from datetime import datetime
+from math import isfinite
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -126,6 +127,17 @@ def validate_image(image_path: Path) -> Optional[Tuple[int, int]]:
         return None
 
 
+def read_label_text(label_path: Path) -> Optional[str]:
+    """Return label text, or quarantine missing and unreadable labels."""
+    try:
+        return label_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        log_quarantine(label_path, "Missing label file")
+    except (OSError, UnicodeError) as exc:
+        log_quarantine(label_path, f"Cannot read label file: {exc}")
+    return None
+
+
 def validate_and_harmonize_bbox(
     line: str,
     target_class_id: int,
@@ -136,24 +148,24 @@ def validate_and_harmonize_bbox(
     Returns harmonized line: '<target_class_id> <x> <y> <w> <h>' or None.
     """
     parts = line.strip().split()
-    if len(parts) < 5:
+    if len(parts) != 5:
         return None
     try:
+        source_class = int(parts[0])
         x, y, w, h = float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])
     except ValueError:
+        return None
+    if source_class < 0 or not all(isfinite(value) for value in (x, y, w, h)):
         return None
 
     # Discard degenerate boxes
     if w <= 0.0 or h <= 0.0 or w > 1.0 or h > 1.0:
         return None
 
-    # Check bounds with minor tolerance
-    if x < -0.05 or x > 1.05 or y < -0.05 or y > 1.05:
+    if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
         return None
 
-    # Clamp strictly to [0.0, 1.0] interval
-    x = float(np.clip(x, 0.0, 1.0))
-    y = float(np.clip(y, 0.0, 1.0))
+    # Preserve the legacy minimum size and clip edge-crossing source boxes.
     w = float(np.clip(w, 0.001, 1.0))
     h = float(np.clip(h, 0.001, 1.0))
 
@@ -212,7 +224,10 @@ def collect_source_a_samples() -> List[Dict]:
             img_path = file_map.get(img_name)
             lbl_path = file_map.get(lbl_name)
 
-            if not img_path or not lbl_path:
+            if not img_path:
+                continue
+            if not lbl_path:
+                log_quarantine(img_path, f"Missing label file: {lbl_name}")
                 continue
 
             samples.append(
@@ -252,10 +267,14 @@ def collect_source_b_samples(
 
     for img_path in img_files:
         lbl_path = img_path.parent.parent / "labels" / f"{img_path.stem}.txt"
-        if not lbl_path.exists():
+        label_text = read_label_text(lbl_path)
+        if label_text is None:
             continue
 
-        is_neg = img_path.name.startswith("neg_") or lbl_path.stat().st_size == 0
+        is_neg = not label_text.strip()
+        if img_path.name.startswith("neg_") and not is_neg:
+            log_quarantine(lbl_path, "Background filename has non-empty labels")
+            continue
 
         if is_neg:
             negatives.append(
@@ -326,7 +345,11 @@ def collect_extra_knife_samples() -> List[Dict]:
             # Try same directory
             lbl_p = img_p.parent / f"{img_p.stem}.txt"
 
-        if not lbl_p.exists() or lbl_p.stat().st_size == 0:
+        label_text = read_label_text(lbl_p)
+        if label_text is None:
+            continue
+        if not label_text.strip():
+            log_quarantine(lbl_p, "Empty label file for supplementary knife sample")
             continue
 
         knife_samples.append(
@@ -435,6 +458,8 @@ def apply_knife_augmentation(
 def generate_augmented_knife_samples(
     pooled_knives: List[Dict],
     target_total_knives: int = 1350,
+    *,
+    seed: int = 42,
 ) -> List[Dict]:
     """
     Generate synthetic augmented knife samples to hit target range (1,200 – 1,500 total).
@@ -445,6 +470,9 @@ def generate_augmented_knife_samples(
     if deficit == 0:
         logger.info("Knife count (%d) already meets target (%d).", current_count, target_total_knives)
         return []
+    if not pooled_knives:
+        logger.warning("No training Knife sources available for augmentation.")
+        return []
 
     logger.info(
         "Augmenting Knives: Generating %d synthetic samples to scale from %d to %d...",
@@ -453,11 +481,11 @@ def generate_augmented_knife_samples(
         target_total_knives,
     )
 
-    random.seed(42)
-    selected_for_aug = random.sample(pooled_knives, min(deficit, len(pooled_knives)))
+    rng = random.Random(seed)
+    selected_for_aug = rng.sample(pooled_knives, min(deficit, len(pooled_knives)))
     # If deficit > len(pooled_knives), sample with replacement
     while len(selected_for_aug) < deficit:
-        selected_for_aug.append(random.choice(pooled_knives))
+        selected_for_aug.append(rng.choice(pooled_knives))
 
     aug_modes = ["flip", "rotate", "photometric", "combined_flip", "combined_rotate"]
     augmented_samples: List[Dict] = []
@@ -495,37 +523,35 @@ def process_and_copy_sample(
     is_neg = sample["is_negative"]
     is_aug = sample.get("is_augmented", False)
 
+    label_text = read_label_text(lbl_path)
+    if label_text is None:
+        return False
     dims = validate_image(img_path)
     if dims is None:
         return False
     w_img, h_img = dims
 
     if is_neg:
+        if label_text.strip():
+            log_quarantine(lbl_path, "Background sample has non-empty labels")
+            return False
         shutil.copy2(img_path, dest_img_path)
         dest_lbl_path.write_text("", encoding="utf-8")
         return True
 
-    if not lbl_path.exists():
-        log_quarantine(img_path, "Missing label file for positive sample")
-        return False
-
-    try:
-        lines = lbl_path.read_text(encoding="utf-8").strip().splitlines()
-    except Exception as exc:
-        log_quarantine(lbl_path, f"Cannot read label file: {exc}")
-        return False
-
     valid_boxes: List[Tuple[float, float, float, float]] = []
-    for line in lines:
+    for line_number, line in enumerate(label_text.splitlines(), 1):
         if not line.strip():
             continue
         v_line = validate_and_harmonize_bbox(line, target_class, dims)
-        if v_line:
-            parts = v_line.split()
-            valid_boxes.append((float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])))
+        if v_line is None:
+            log_quarantine(lbl_path, f"Malformed bounding box on line {line_number}")
+            return False
+        parts = v_line.split()
+        valid_boxes.append((float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4])))
 
     if not valid_boxes:
-        log_quarantine(img_path, "No valid bounding boxes after coordinate normalization")
+        log_quarantine(lbl_path, "Empty label file for positive sample")
         return False
 
     if is_aug:
@@ -536,8 +562,9 @@ def process_and_copy_sample(
         aug_mode = sample.get("aug_mode", "flip")
         img_aug, aug_bboxes = apply_knife_augmentation(img, valid_boxes, aug_mode)
 
-        # Write augmented image
-        cv2.imwrite(str(dest_img_path), img_aug)
+        if not cv2.imwrite(str(dest_img_path), img_aug):
+            log_quarantine(img_path, f"Could not write augmented image: {dest_img_path}")
+            return False
 
         # Write augmented label
         aug_lines = [f"1 {bx[0]:.6f} {bx[1]:.6f} {bx[2]:.6f} {bx[3]:.6f}" for bx in aug_bboxes]
@@ -558,28 +585,48 @@ def split_and_write_dataset(
     val_ratio: float = 0.20,
     test_ratio: float = 0.10,
     seed: int = 42,
+    *,
+    target_total_knives: Optional[int] = None,
 ) -> Dict[str, Dict[str, int]]:
-    """Partition dataset into Train/Val/Test splits with stratified class balance."""
+    """Split original images by source, then generate training augmentations."""
     random.seed(seed)
     np.random.seed(seed)
 
-    guns = [s for s in all_samples if not s["is_negative"] and s["target_class"] == 0]
-    knives = [s for s in all_samples if not s["is_negative"] and s["target_class"] == 1]
-    negatives = [s for s in all_samples if s["is_negative"]]
+    by_image: Dict[Path, List[Dict]] = {}
+    for sample in all_samples:
+        if sample.get("is_augmented"):
+            raise ValueError("Pass original images only; augmentation runs after splitting.")
+        by_image.setdefault(sample["image_path"].resolve(), []).append(sample)
 
-    random.shuffle(guns)
-    random.shuffle(knives)
-    random.shuffle(negatives)
+    by_class: Dict[int, List[List[Dict]]] = {0: [], 1: [], -1: []}
+    for path, records in by_image.items():
+        classes = {-1 if s["is_negative"] else s["target_class"] for s in records}
+        if len(classes) != 1 or not classes.issubset(by_class):
+            log_quarantine(path, "Conflicting or unsupported classes for one source image")
+            continue
+        by_class[classes.pop()].append(records)
 
-    splits = {"train": [], "val": [], "test": []}
-
-    for group in (guns, knives, negatives):
+    splits: Dict[str, List[Dict]] = {"train": [], "val": [], "test": []}
+    for group in by_class.values():
+        random.shuffle(group)
         n = len(group)
         n_train = int(n * train_ratio)
         n_val = int(n * val_ratio)
-        splits["train"].extend(group[:n_train])
-        splits["val"].extend(group[n_train : n_train + n_val])
-        splits["test"].extend(group[n_train + n_val :])
+        for split_name, partition in (
+            ("train", group[:n_train]),
+            ("val", group[n_train : n_train + n_val]),
+            ("test", group[n_train + n_val :]),
+        ):
+            for records in partition:
+                splits[split_name].extend(records)
+
+    if target_total_knives is not None:
+        train_knives = [s for s in splits["train"] if not s["is_negative"] and s["target_class"] == 1]
+        original_knives = sum(len(records) for records in by_class[1])
+        deficit = max(0, target_total_knives - original_knives)
+        splits["train"].extend(
+            generate_augmented_knife_samples(train_knives, len(train_knives) + deficit, seed=seed)
+        )
 
     for split_name in ("train", "val", "test"):
         (CURATED_DIR / "images" / split_name).mkdir(parents=True, exist_ok=True)
@@ -686,22 +733,11 @@ def main() -> None:
                 len([s for s in source_a_samples if s["target_class"] == 1]),
                 len(extra_knife_samples))
 
-    # 4. Generate Spatial & Photometric Knife Augmentations
-    augmented_knives = generate_augmented_knife_samples(
-        knives_pooled,
-        target_total_knives=args.target_knives,
-    )
-    all_knives = knives_pooled + augmented_knives
-    all_positives = guns_pooled + all_knives
-
-    logger.info("Total Final Positives: %d (Guns: %d, Knives: %d [%.1f%%])",
-                len(all_positives),
-                len(guns_pooled),
-                len(all_knives),
-                100.0 * len(all_knives) / len(all_positives))
-
-    # 5. Negative Background Samples (~15% of total dataset)
-    target_neg_count = int(len(all_positives) * args.neg_ratio / (1.0 - args.neg_ratio))
+    # Estimate background sampling from the configured Knife target.
+    all_positives = guns_pooled + knives_pooled
+    planned_knives = max(len(knives_pooled), args.target_knives) if knives_pooled else 0
+    planned_positives = len(guns_pooled) + planned_knives
+    target_neg_count = int(planned_positives * args.neg_ratio / (1.0 - args.neg_ratio))
     target_neg_count = min(target_neg_count, len(source_b_negatives))
 
     random.seed(42)
@@ -709,7 +745,7 @@ def main() -> None:
     logger.info(
         "Selected %d negative background samples (~%.1f%% of dataset)",
         len(selected_negatives),
-        100.0 * len(selected_negatives) / (len(all_positives) + len(selected_negatives)),
+        100.0 * len(selected_negatives) / max(1, planned_positives + len(selected_negatives)),
     )
 
     all_samples = all_positives + selected_negatives
@@ -721,8 +757,8 @@ def main() -> None:
         shutil.rmtree(CURATED_DIR)
     CURATED_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 7. Stratified Split and Write
-    stats = split_and_write_dataset(all_samples, seed=42)
+    # Split the sources before generating training-only Knife augmentations.
+    stats = split_and_write_dataset(all_samples, seed=42, target_total_knives=args.target_knives)
 
     # 8. Generate dataset.yaml
     yaml_path = generate_dataset_yaml()
