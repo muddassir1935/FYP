@@ -289,6 +289,30 @@ class ApiTestCase(unittest.TestCase):
         )
         self.assertEqual(res.status_code, 409)
 
+    def test_run_start_conflict_when_stopping(self) -> None:
+        self.runner._state = "stopping"
+        with patch.object(self.runner, "start", wraps=self.runner.start) as start:
+            res = self.client.post(
+                "/api/run/start",
+                json={"source_type": "video", "source": "clip.mp4", "weights_id": "best.pt"},
+            )
+        self.assertEqual(res.status_code, 409)
+        start.assert_not_called()
+
+    def test_runner_start_conflict_after_api_precheck_is_409(self) -> None:
+        start = self.runner.start
+
+        def start_after_state_change(config):
+            self.runner._state = "stopping"
+            return start(config)
+
+        with patch.object(self.runner, "start", side_effect=start_after_state_change):
+            res = self.client.post(
+                "/api/run/start",
+                json={"source_type": "video", "source": "clip.mp4", "weights_id": "best.pt"},
+            )
+        self.assertEqual(res.status_code, 409)
+
     def test_run_start_passes_confirm_knobs_to_runner(self) -> None:
         # The voter knobs must reach RunConfig, not just validate.
         from src.backend.runner import RunInfo

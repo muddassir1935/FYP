@@ -332,12 +332,20 @@ class _DetectionLog:
                 )
         try:
             handle.flush()
-        except Exception:
-            pass
+        except Exception as exc:
+            if not self._broken:
+                print(
+                    f"WARNING: detection log final flush failed for {self.path}: {exc}",
+                    file=sys.stderr,
+                )
         try:
             handle.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            if not self._broken:
+                print(
+                    f"WARNING: detection log close failed for {self.path}: {exc}",
+                    file=sys.stderr,
+                )
 
     def _write_line(self, record: dict) -> bool:
         try:
@@ -353,7 +361,8 @@ class _DetectionLog:
         if not self._broken:
             print(
                 f"WARNING: detection logging disabled ({why}) "
-                "— detection continues."
+                "— detection continues.",
+                file=sys.stderr,
             )
         self._broken = True
         self.close()

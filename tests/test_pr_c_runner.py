@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -94,16 +96,30 @@ class WebLifecycleTest(unittest.TestCase):
         handle = Mock()
         handle.write.side_effect = len
         handle.flush.side_effect = OSError("disk full")
+        stderr = io.StringIO()
         with (
             patch("src.pipeline.timestamp_sidecar.open", return_value=handle),
-            self.assertLogs("sentinel.demo_runner", "WARNING") as logs,
+            redirect_stderr(stderr),
         ):
             self.drive_display("eof", recording=True)
         status = self.runner.status()
         self.assertEqual(status.state, "stopped")
         self.assertIn("Timestamp sidecar flush failed", status.warning or "")
-        self.assertIn("disk full", "\n".join(logs.output))
+        self.assertIn("disk full", stderr.getvalue())
+        self.assertEqual(stderr.getvalue().count("WARNING:"), 1)
         handle.close.assert_called_once()
+
+    def test_uploaded_video_is_protected_until_stopping_finishes(self) -> None:
+        upload = self.root / "uploads" / "clip.mp4"
+        upload.parent.mkdir()
+        upload.write_bytes(b"fixture")
+        self.runner._config = RunConfig(
+            source_type="video", source="uploads/clip.mp4", weights_id="best.pt",
+        )
+        self.runner._state = "stopping"
+        with self.assertRaisesRegex(RuntimeError, "used by an active run"):
+            self.runner.delete_uploaded_video("uploads/clip.mp4")
+        self.assertEqual(upload.read_bytes(), b"fixture")
 
     def test_partial_snapshot_deletion_reports_failure(self) -> None:
         blocked = self.runner.snapshots_dir / "threat_Gun_20261121_120000_t1.jpg"
