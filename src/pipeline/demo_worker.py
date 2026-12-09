@@ -11,13 +11,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from .annotate import draw_annotations
-from .capture import FrameSource
+from .capture import FrameSource, source_label
 from .rolling_fps import RollingFps
 from .track_voting import TrackClassVoter, TrackedDetection
 from .weapon_detector import Detection, WeaponDetector
@@ -148,7 +149,7 @@ class _DetectionLog:
         # deflates the computed false-alarms/hour.
         self._paused_total_s = 0.0
         self._pause_started: float | None = None
-        self._source = source
+        self._source = source_label(source) if source is not None else None
         self._recording = recording
         try:
             log_dir = Path(log_dir)
@@ -163,13 +164,14 @@ class _DetectionLog:
             self.path = path
             self._handle = open(path, "w", encoding="utf-8", buffering=8192)
             if not self._write_line(self._header(detector, voter, tracker)):
-                raise OSError("could not write log header")
+                self.path = None
+                return
             # The header must be durable immediately: a run that is
             # killed (or crashes) before 50 lines still leaves a
             # self-describing file behind.
             self.flush()
         except Exception as exc:
-            print(f"WARNING: detection logging disabled ({exc})")
+            print(f"WARNING: detection logging disabled ({exc})", file=sys.stderr)
             self._broken = True
             self._handle = None
             self.path = None
@@ -320,9 +322,14 @@ class _DetectionLog:
                 ),
             }
             try:
-                handle.write(json.dumps(summary) + "\n")
-            except Exception:
-                pass  # best effort: the header + detections are already there
+                line = json.dumps(summary) + "\n"
+                if handle.write(line) != len(line):
+                    raise OSError("short write")
+            except Exception as exc:
+                print(
+                    f"WARNING: detection log summary write failed for {self.path}: {exc}",
+                    file=sys.stderr,
+                )
         try:
             handle.flush()
         except Exception:
@@ -334,10 +341,12 @@ class _DetectionLog:
 
     def _write_line(self, record: dict) -> bool:
         try:
-            self._handle.write(json.dumps(record) + "\n")
+            line = json.dumps(record) + "\n"
+            if self._handle.write(line) != len(line):
+                raise OSError("short write")
             return True
         except Exception as exc:
-            self._fail(f"write failed: {exc}")
+            self._fail(f"{record['type']} write failed for {self.path}: {exc}")
             return False
 
     def _fail(self, why: str) -> None:
