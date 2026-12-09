@@ -19,7 +19,9 @@ from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from .runner import SNAPSHOT_RE, VIDEO_EXTENSIONS, DemoRunner, RunConfig
+from .runner import (
+    BUSY_RUN_STATES, SNAPSHOT_RE, VIDEO_EXTENSIONS, DemoRunner, RunConfig, RunConflictError,
+)
 from .schemas import (
     DemoDefaults,
     HealthStatus,
@@ -241,7 +243,7 @@ def create_app(
     # -- run control ---------------------------------------------------
     @app.post("/api/run/start", response_model=RunStatus)
     def run_start(body: RunStartRequest):
-        if runner.state in ("starting", "running", "paused"):
+        if runner.state in BUSY_RUN_STATES:
             raise HTTPException(409, "A run is already active — stop it first.")
         config = RunConfig(
             source_type=body.source_type,
@@ -261,6 +263,8 @@ def create_app(
         )
         try:
             info = runner.start(config)
+        except RunConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         except RuntimeError as exc:

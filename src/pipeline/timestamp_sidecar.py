@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from typing import Callable
 
 
 def sidecar_path_for(recording_path: str | Path) -> Path:
@@ -39,8 +40,11 @@ SIDECAR_FLUSH_EVERY_LINES = 50
 class TimestampSidecar:
     """One JSONL line per recorded frame: frame_index + monotonic ts."""
 
-    def __init__(self, recording_path: str | Path) -> None:
+    def __init__(
+        self, recording_path: str | Path, *, on_warning: Callable[[str], None] | None = None,
+    ) -> None:
         self.path = sidecar_path_for(recording_path)
+        self._on_warning = on_warning
         self._handle: object | None = None
         self._broken = False
         self._lines_since_flush = 0
@@ -48,12 +52,7 @@ class TimestampSidecar:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self._handle = open(self.path, "w", encoding="utf-8", buffering=8192)
         except Exception as exc:
-            print(
-                f"WARNING: timestamp sidecar disabled (could not open {self.path}: {exc}).",
-                file=sys.stderr,
-            )
-            self._broken = True
-            self._handle = None
+            self._report_failure(f"Timestamp sidecar open failed for {self.path}: {exc}")
 
     def __enter__(self) -> "TimestampSidecar":
         return self
@@ -63,7 +62,7 @@ class TimestampSidecar:
 
     @property
     def disabled(self) -> bool:
-        """True after an open or write failure disables sidecar writes."""
+        """True after an I/O failure disables the sidecar."""
         return self._broken
 
     def write(self, frame_index: int, ts: float) -> None:
@@ -80,33 +79,41 @@ class TimestampSidecar:
             if self._lines_since_flush >= SIDECAR_FLUSH_EVERY_LINES:
                 self.flush()
         except Exception as exc:
-            print(
-                f"WARNING: timestamp sidecar disabled (write failed at frame "
-                f"{frame_index} for {self.path}: {exc}) — recording continues.",
-                file=sys.stderr,
+            self._report_failure(
+                f"Timestamp sidecar write failed at frame {frame_index} for {self.path}: {exc}"
             )
-            self._broken = True
             self.close()
 
+    def _report_failure(self, message: str) -> None:
+        if self._broken:
+            return
+        self._broken = True
+        print(f"WARNING: {message}", file=sys.stderr)
+        if self._on_warning is not None:
+            self._on_warning(message)
+
     def flush(self) -> None:
-        if self._handle is None:
+        if self._handle is None or self._broken:
             return
         try:
             self._handle.flush()
             self._lines_since_flush = 0
-        except Exception:
-            pass
+        except Exception as exc:
+            try:
+                self._report_failure(f"Timestamp sidecar flush failed for {self.path}: {exc}")
+            finally:
+                self._close_handle()
 
     def close(self) -> None:
+        self.flush()
+        self._close_handle()
+
+    def _close_handle(self) -> None:
         handle, self._handle = self._handle, None
         self._lines_since_flush = 0
         if handle is None:
             return
         try:
-            handle.flush()
-        except Exception:
-            pass
-        try:
             handle.close()
-        except Exception:
-            pass
+        except Exception as exc:
+            self._report_failure(f"Timestamp sidecar close failed for {self.path}: {exc}")

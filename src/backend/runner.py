@@ -24,7 +24,6 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
 
 from src.pipeline import (
     FALLBACK_FPS,
@@ -47,6 +46,7 @@ logger = logging.getLogger("sentinel.demo_runner")
 JOIN_TIMEOUT_S = 5.0
 # Idle sleep in the display loop while paused.
 PAUSED_POLL_SLEEP_S = 0.02
+BUSY_RUN_STATES = frozenset({"starting", "running", "paused", "stopping"})
 
 VIDEO_EXTENSIONS = {".mp4", ".avi", ".mov", ".mkv", ".webm"}
 SNAPSHOT_RE = re.compile(
@@ -54,31 +54,8 @@ SNAPSHOT_RE = re.compile(
 )
 
 
-class _WebTimestampSidecar(TimestampSidecar):
-    """Surface buffered I/O failures through the dashboard's run warning."""
-
-    def __init__(self, path: str, warn: Callable[[str], None]) -> None:
-        super().__init__(path)
-        self._warn = warn
-
-    def flush(self) -> None:
-        if self._handle is None or self.disabled:
-            return
-        try:
-            self._handle.flush()
-            self._lines_since_flush = 0
-        except Exception as exc:
-            self._broken = True
-            self._warn(f"Timestamp sidecar flush failed for {self.path}: {exc}")
-
-    def close(self) -> None:
-        self.flush()
-        handle, self._handle = self._handle, None
-        if handle is not None:
-            try:
-                handle.close()
-            except Exception as exc:
-                self._warn(f"Timestamp sidecar close failed for {self.path}: {exc}")
+class RunConflictError(RuntimeError):
+    """A run is already active or its resources are still being released."""
 
 
 @dataclass(frozen=True)
@@ -198,8 +175,8 @@ class DemoRunner:
         """Start a run. Raises ValueError on a bad config, RuntimeError
         if a run is already active or the model cannot load."""
         with self._lock:
-            if self._state in ("starting", "running", "paused", "stopping"):
-                raise RuntimeError("A run is already active — stop it first.")
+            if self._state in BUSY_RUN_STATES:
+                raise RunConflictError("A run is already active — stop it first.")
             weights_path = self._resolve_weights(config.weights_id)
             source = self._resolve_source(config)
             self._state = "starting"
@@ -604,7 +581,7 @@ class DemoRunner:
         """Delete a video inside ``videos/uploads/``.
 
         Raises ``ValueError`` for invalid paths or non-uploaded files,
-        ``RuntimeError`` if the video is in use by an active/paused run,
+        ``RuntimeError`` if an active or stopping run still uses the video,
         ``FileNotFoundError`` if the file does not exist, and
         ``OSError`` if the delete itself fails (e.g. the file is open
         on Windows — the API maps that to 409).
@@ -627,7 +604,7 @@ class DemoRunner:
                 "Only uploaded videos inside uploads/ can be deleted."
             )
         with self._lock:
-            if self._state in ("starting", "running", "paused"):
+            if self._state in BUSY_RUN_STATES:
                 in_use = self._config is None or (
                     self._config.source_type == "video"
                     and (self.videos_dir / self._config.source).resolve()
@@ -934,11 +911,14 @@ class DemoRunner:
         recording_failed = False
         display_error: str | None = None
 
-        def warn(message: str) -> None:
-            logger.warning(message)
+        def set_warning(message: str) -> None:
             with self._lock:
                 if self._display_thread is me:
                     self._warning = message
+
+        def warn(message: str) -> None:
+            logger.warning(message)
+            set_warning(message)
 
         try:
             while not self._stop_event.is_set():
@@ -1015,7 +995,7 @@ class DemoRunner:
                                 # problem is the same either way),
                                 # joining the detection log on
                                 # frame_index.
-                                sidecar = _WebTimestampSidecar(saved_video_path, warn)
+                                sidecar = TimestampSidecar(saved_video_path, on_warning=set_warning)
                     if writer is not None:
                         # Raw frames by default (record_raw): the
                         # annotated recording is useless as training

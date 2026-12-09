@@ -237,6 +237,33 @@ class BufferedWriteTest(unittest.TestCase):
             self.assertIn("write failed at frame 14", stderr.getvalue())
             self.assertIn("short write", stderr.getvalue())
 
+    def test_sidecar_flush_or_close_failure_warns_once_and_disables_writes(self) -> None:
+        for operation in ("flush", "close"):
+            with self.subTest(operation=operation):
+                handle = Mock()
+                getattr(handle, operation).side_effect = OSError("disk full")
+                # Closing may itself retry the failed flush.
+                if operation == "flush":
+                    handle.close.side_effect = OSError("close also failed")
+                stderr = io.StringIO()
+                on_warning = Mock()
+                with (
+                    tempfile.TemporaryDirectory() as temp,
+                    patch("src.pipeline.timestamp_sidecar.open", return_value=handle),
+                    redirect_stderr(stderr),
+                ):
+                    sidecar = TimestampSidecar(Path(temp) / "recording.mp4", on_warning=on_warning)
+                    getattr(sidecar, operation)()
+                    sidecar.close()
+                    sidecar.write(1, 10.0)
+                self.assertTrue(sidecar.disabled)
+                self.assertEqual(stderr.getvalue().count("WARNING:"), 1)
+                self.assertIn(f"Timestamp sidecar {operation} failed", stderr.getvalue())
+                on_warning.assert_called_once()
+                handle.flush.assert_called_once()
+                handle.close.assert_called_once()
+                handle.write.assert_not_called()
+
     def test_detection_log_reports_buffered_detection_and_summary_write_failures(self) -> None:
         for record_type in ("detection", "run_summary"):
             with self.subTest(record_type=record_type):
@@ -248,11 +275,11 @@ class BufferedWriteTest(unittest.TestCase):
                     return len(line)
 
                 handle.write.side_effect = write
-                stderr = io.StringIO()
+                stdout, stderr = io.StringIO(), io.StringIO()
                 with (
                     tempfile.TemporaryDirectory() as temp,
                     patch("src.pipeline.demo_worker.open", return_value=handle),
-                    redirect_stdout(stderr),
+                    redirect_stdout(stdout),
                     redirect_stderr(stderr),
                 ):
                     log = _DetectionLog(
@@ -260,11 +287,41 @@ class BufferedWriteTest(unittest.TestCase):
                         tracker="bytetrack.yaml",
                     )
                     if record_type == "detection":
+                        handle.flush.side_effect = OSError("cleanup flush failed")
+                        handle.close.side_effect = OSError("cleanup close failed")
                         self.assertFalse(log._write_line({"type": "detection"}))
                     log.close()
                     log.close()
+                self.assertEqual(stdout.getvalue(), "")
                 self.assertEqual(stderr.getvalue().count("WARNING:"), 1)
                 self.assertIn("buffer write failed", stderr.getvalue())
+                handle.close.assert_called_once()
+
+    def test_detection_log_final_flush_or_close_failure_warns_on_stderr(self) -> None:
+        for operation, message in (
+            ("flush", "detection log final flush failed"),
+            ("close", "detection log close failed"),
+        ):
+            with self.subTest(operation=operation):
+                handle = Mock()
+                handle.write.side_effect = len
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with (
+                    tempfile.TemporaryDirectory() as temp,
+                    patch("src.pipeline.demo_worker.open", return_value=handle),
+                    redirect_stdout(stdout),
+                    redirect_stderr(stderr),
+                ):
+                    log = _DetectionLog(
+                        Path(temp), detector=object(), voter=TrackClassVoter(),
+                        tracker="bytetrack.yaml",
+                    )
+                    getattr(handle, operation).side_effect = OSError("disk full")
+                    log.close()
+                    log.close()
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(stderr.getvalue().count("WARNING:"), 1)
+                self.assertIn(message, stderr.getvalue())
                 handle.close.assert_called_once()
 
 
