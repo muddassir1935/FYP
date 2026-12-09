@@ -27,19 +27,13 @@ if str(REPO_ROOT) not in sys.path:
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
-def _port_free(port: int) -> bool:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        return sock.connect_ex(("127.0.0.1", port)) != 0
-
-
 def _port_listening(host: str, port: int) -> bool:
     """True when something accepts TCP on (host, port)."""
-    target = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-    family = socket.AF_INET6 if ":" in target else socket.AF_INET
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
     try:
         with socket.socket(family, socket.SOCK_STREAM) as sock:
             sock.settimeout(0.2)
-            return sock.connect_ex((target, port)) == 0
+            return sock.connect_ex((host, port)) == 0
     except OSError:
         return False
 
@@ -47,7 +41,7 @@ def _port_listening(host: str, port: int) -> bool:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="SENTINEL demo web UI")
     parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", choices=sorted(LOOPBACK_HOSTS), default="127.0.0.1")
     parser.add_argument("--no-browser", action="store_true",
                         help="Do not open the browser automatically.")
     parser.add_argument("--videos-dir", default=None,
@@ -67,19 +61,13 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    bind_host = "127.0.0.1" if args.host == "localhost" else args.host
     # The runner logs run start/stop/error + per-run summaries through
     # the logging module; make sure they reach the terminal.
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    if args.host not in LOOPBACK_HOSTS:
-        print(
-            f"WARNING: binding to {args.host} — the demo console has no "
-            "authentication, including on POST /api/server/shutdown. "
-            "Only do this on a trusted network.",
-            file=sys.stderr,
-        )
     try:
         import uvicorn
     except ImportError:
@@ -91,9 +79,9 @@ def main() -> int:
     from src.backend import create_app
 
     port = args.port
-    if not _port_free(port):
+    if _port_listening(bind_host, port):
         for candidate in range(args.port + 1, args.port + 11):
-            if _port_free(candidate):
+            if not _port_listening(bind_host, candidate):
                 print(f"Port {port} is busy; using {candidate} instead.")
                 port = candidate
                 break
@@ -111,17 +99,20 @@ def main() -> int:
     )
     # Own the Server object (instead of uvicorn.run) so the console's
     # Stop server button can shut the process down via should_exit.
-    config = uvicorn.Config(app, host=args.host, port=port, log_level="warning")
+    config = uvicorn.Config(
+        app, host=bind_host, port=port, log_level="warning", proxy_headers=False
+    )
     server = uvicorn.Server(config)
     app.state.uvicorn_server = server
-    url = f"http://{args.host}:{port}"
+    url_host = "[::1]" if bind_host == "::1" else bind_host
+    url = f"http://{url_host}:{port}"
     print("SENTINEL demo console")
     print(f"  Open {url}")
     print("  Stop: Ctrl+C here, or the Stop server button in the console.")
     # Run the server on a thread so the browser opens only AFTER the
     # server has bound the port (it used to open first, so the first
     # load could hit connection-refused on a slow machine). Waiting for
-    # the bind also settles the _port_free check-then-bind race: if the
+    # the bind also settles the port check-then-bind race: if the
     # port was taken in between, the server thread dies and we report
     # it instead of opening a dead URL.
     thread = threading.Thread(
@@ -132,7 +123,7 @@ def main() -> int:
     for _ in range(100):  # up to ~10 s for a slow first bind
         if not thread.is_alive():
             break
-        if _port_listening(args.host, port):
+        if _port_listening(bind_host, port):
             bound = True
             break
         time.sleep(0.1)

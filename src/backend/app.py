@@ -8,8 +8,11 @@ routes in ``docs/demo_ui_plan.md`` §5. Created through
 
 from __future__ import annotations
 
+import os
 import time
+from itertools import count
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import urlparse
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
@@ -32,9 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIR = REPO_ROOT / "src" / "frontend"
 MAX_UPLOAD_MB = 500
 
-# Hosts the demo console is allowed to answer state-changing requests
-# for. The launcher binds loopback only (scripts/run_demo_ui.py), so
-# any other Host means a DNS-rebinding attempt, not a real user.
+# The demo permits local clients and loopback Host headers on protected routes.
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -92,24 +93,25 @@ def create_app(
     app.state.uvicorn_server = None
 
     # -- origin / host check -------------------------------------------
-    # The bodiless POSTs (/api/run/stop, /api/server/shutdown, ...) can
-    # be triggered by any open web page, so every non-GET request must
-    # prove it came from this console and not a foreign site:
-    #   * GETs pass through untouched (they change no state).
-    #   * A non-loopback Host is rejected outright (DNS-rebinding
-    #     defence — the launcher binds loopback only).
-    #   * With no Origin header (curl, same-machine scripts), a
-    #     loopback Host is enough.
-    #   * With an Origin header, its host must equal the request Host
-    #     (hosts compared, not ports — the launcher picks a free port
-    #     near 8000, so the port varies).
+    # Protect writes and private media reads even under a direct ASGI launch.
+    # Local image requests and curl may omit Origin. When present, its host
+    # must match the loopback Host header, as on the existing write paths.
     @app.middleware("http")
     async def check_origin_host(request: Request, call_next):  # type: ignore[no-untyped-def]
-        if request.method != "GET":
+        path = request.url.path.rstrip("/")
+        reads_media = path in {"/api/stream", "/api/snapshots"} or path.startswith(
+            "/snapshots/"
+        )
+        if request.method != "GET" or reads_media:
             host = _host_without_port(request.headers.get("host", ""))
             if host not in LOOPBACK_HOSTS:
                 return JSONResponse(
                     {"detail": "Forbidden: non-local Host header."},
+                    status_code=403,
+                )
+            if request.client is None or request.client.host not in LOOPBACK_HOSTS:
+                return JSONResponse(
+                    {"detail": "Forbidden: non-local client."},
                     status_code=403,
                 )
             origin = request.headers.get("origin")
@@ -186,8 +188,10 @@ def create_app(
         return [WeightsEntry(**w) for w in runner.list_weights()]
 
     @app.post("/api/upload", response_model=VideoEntry, status_code=201)
-    def upload(file: UploadFile = File(...)):
-        suffix = Path(file.filename or "").suffix.lower()
+    def upload(file: UploadFile = File(...)) -> VideoEntry:
+        # Keep only the bare filename: no directory parts from the client.
+        original = Path(Path(file.filename or "").name)
+        suffix = original.suffix.lower()
         if suffix not in VIDEO_EXTENSIONS:
             raise HTTPException(
                 400,
@@ -195,43 +199,39 @@ def create_app(
                 f"(allowed: {', '.join(sorted(VIDEO_EXTENSIONS))}).",
             )
         uploads_dir = videos_dir / "uploads"
-        uploads_dir.mkdir(parents=True, exist_ok=True)
-        # Keep only the bare filename: no directory parts from the client.
-        name = Path(file.filename or "upload").name
-        target = uploads_dir / name
-        if target.exists():
-            stem, ext = target.stem, target.suffix
-            target = uploads_dir / f"{stem}_{int(time.time())}{ext}"
+        target = uploads_dir / original
         limit = MAX_UPLOAD_MB * 1_000_000
         written = 0
         try:
-            with open(target, "wb") as fh:
-                while True:
-                    chunk = file.file.read(1 << 20)
-                    if not chunk:
+            uploads_dir.mkdir(parents=True, exist_ok=True)
+            with TemporaryDirectory(prefix=".upload-", dir=uploads_dir) as staging:
+                # An incomplete upload must not appear in the video listing.
+                staged = Path(staging) / f"video{suffix}.part"
+                with staged.open("wb") as fh:
+                    while chunk := file.file.read(1 << 20):
+                        written += len(chunk)
+                        if written > limit:
+                            raise HTTPException(
+                                413, f"Upload exceeds the {MAX_UPLOAD_MB} MB cap."
+                            )
+                        fh.write(chunk)
+                duration = DemoRunner._probe_duration(staged)
+                if duration is None:
+                    raise HTTPException(
+                        400,
+                        f"OpenCV could not open {file.filename!r} as a video — "
+                        "the file is not a playable video.",
+                    )
+                # Publish the complete file atomically without replacing any
+                # existing destination. Cleanup only removes the private staging link.
+                for index in count(1):
+                    try:
+                        os.link(staged, target)
                         break
-                    written += len(chunk)
-                    if written > limit:
-                        raise HTTPException(
-                            413, f"Upload exceeds the {MAX_UPLOAD_MB} MB cap."
-                        )
-                    fh.write(chunk)
-        except HTTPException:
-            target.unlink(missing_ok=True)
-            raise
+                    except FileExistsError:
+                        target = uploads_dir / f"{original.stem}_{index}{original.suffix}"
         except OSError as exc:
-            target.unlink(missing_ok=True)
             raise HTTPException(500, f"Could not save the upload: {exc}") from exc
-        # Probe the content, not just the extension: a .txt renamed to
-        # .mp4 used to upload with 201 and fail only at run start.
-        duration = DemoRunner._probe_duration(target)
-        if duration is None:
-            target.unlink(missing_ok=True)
-            raise HTTPException(
-                400,
-                f"OpenCV could not open {file.filename!r} as a video — "
-                "the file is not a playable video.",
-            )
         return VideoEntry(
             name=target.relative_to(videos_dir).as_posix(),
             size_mb=round(written / 1_000_000, 1),
